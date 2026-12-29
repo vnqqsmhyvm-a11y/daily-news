@@ -202,13 +202,74 @@ def shell(title, base, band_html, main_html, footer_html=""):
 """
 
 
+GROUP_LINE_RE = re.compile(r"^\*\*([^*\n]{1,60}?)\*\*[.:]?\s*$")
+LEAD_STRONG_RE = re.compile(r"^\s*<p><strong>(.+?)</strong>\s*", re.S)
+
+
+def section_groups(md_text, sections):
+    """Section headings written as a bold label alone on its line (e.g. '**Security watch.**').
+    split_sections() drops them because they carry no body, so walk the source blocks in order
+    and attach each heading to the first kept story that follows it. Returns [(label, index)]."""
+    labels = [s["label"] for s in sections]
+    groups, pending, si = [], [], 0
+    blocks = [b for b in re.split(r"\n[ \t]*\n", prep(md_text).strip()) if b.strip()]
+    for b in blocks:
+        first, _, tail = b.partition("\n")
+        gm = GROUP_LINE_RE.match(first.strip())
+        if gm and not tail.strip():
+            gname = gm.group(1).strip().rstrip(".:").strip()
+            if si < len(labels) and labels[si] == gname:
+                # the heading kept its following text, so it is itself a rendered section
+                groups.append((gname, si))
+                for pn in pending:
+                    groups.append((pn, si))
+                pending = []
+                si += 1
+            else:
+                pending.append(gname)
+            continue
+        lab = None
+        m = STANDALONE_RE.match(first)
+        if m:
+            lab = m.group(1)
+        else:
+            m = INLINE_RE.match(b)
+            if m:
+                lab = m.group(1)
+        if lab is not None:
+            lab = lab.strip().rstrip(".:").strip()
+            if si < len(labels) and labels[si] == lab:
+                for gname in pending:
+                    groups.append((gname, si))
+                pending = []
+                si += 1
+        elif si == 0 and sections and labels[0] in ("The Lead", "Tonight’s Brief"):
+            for gname in pending:
+                groups.append((gname, 0))
+            pending = []
+    out, seen = [], set()
+    for gname, idx in groups:
+        if gname not in seen:
+            seen.add(gname)
+            out.append((gname, idx))
+    return out
+
+
 def edition_html(d, md, base, prev_d, next_d, extra_mid=""):
+    """Broadsheet front page (hero layout 10): masthead, section links, lead story with the
+    'In this edition' list in a side column, then the other stories in a 3-column grid."""
     sections = split_sections(md)
     used = set()
     for i, s in enumerate(sections):
         if s["label"] is None:
             s["label"] = "The Lead" if len(sections) > 1 else "Tonight’s Brief"
         s["id"] = slugify(s["label"], used)
+
+    groups = section_groups(md, sections)
+    secnav = ""
+    if len(groups) > 1:
+        links = "".join(f'<li><a href="#{sections[idx]["id"]}">{esc(gname)}</a></li>' for gname, idx in groups)
+        secnav = f'<nav class="secnav" aria-label="Sections"><ul>{links}</ul></nav>'
 
     toc = ""
     if len(sections) > 1:
@@ -217,17 +278,24 @@ def edition_html(d, md, base, prev_d, next_d, extra_mid=""):
 
     def sec(s, lead=False):
         cls = "section lead" if lead else "section"
-        if lead and len(plain(s["md"])) > 1100:
-            cls += " long"  # only long lead stories flow into two columns on desktop
         kick = ' data-kick="Top story"' if lead else ""
+        body = render_md(s["md"])
+        headline = ""
+        if lead:
+            m = LEAD_STRONG_RE.match(body)
+            if m and len(plain(m.group(1))) <= 220:
+                headline = f'<h1 class="lead-headline">{m.group(1).strip()}</h1>\n'
+                body = "<p>" + body[m.end():]
         return (f'<section class="{cls}" id="{s["id"]}">\n'
                 f'<h2 class="kicker"{kick}>{esc(s["label"])}</h2>\n'
-                f'<div class="body">\n{render_md(s["md"])}\n</div>\n</section>')
+                f'{headline}'
+                f'<div class="body">\n{body}\n</div>\n</section>')
 
     lead = sec(sections[0], lead=True)
     rest = "\n".join(sec(s) for s in sections[1:])
     rest_html = f'<div class="rest">\n{rest}\n</div>' if rest else ""
-    main = f'{toc}\n<main>\n<article class="edition">\n{lead}\n{rest_html}\n</article>\n</main>'
+    main = (f'{secnav}\n<main>\n<article class="edition front">\n'
+            f'<div class="front-top">\n{lead}\n{toc}\n</div>\n{rest_html}\n</article>\n</main>')
 
     prev_html = (f'<a class="prev" rel="prev" href="{base}{day_path(prev_d)}"><span class="small">Previous edition</span>&larr; {short_date(prev_d)}</a>'
                  if prev_d else '<span class="prev off"><span class="small">Previous edition</span>—</span>')
